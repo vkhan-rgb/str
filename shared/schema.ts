@@ -90,6 +90,41 @@ export const licenseAgreements = pgTable("license_agreements", {
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
+// User license agreement acceptance history
+export const userLicenseAcceptances = pgTable("user_license_acceptances", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  userId: varchar("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  licenseAgreementId: varchar("license_agreement_id").notNull().references(() => licenseAgreements.id),
+  acceptedAt: timestamp("accepted_at").notNull().defaultNow(),
+  ipAddress: text("ip_address"),
+  userAgent: text("user_agent"),
+});
+
+// Translations table for multilingual support
+export const translations = pgTable("translations", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  entityType: text("entity_type").notNull(), // 'product', 'review', 'document', 'license_agreement'
+  entityId: varchar("entity_id").notNull(),
+  fieldName: text("field_name").notNull(), // 'title', 'content', 'description'
+  language: text("language").notNull(), // 'ru', 'en', 'uz'
+  value: text("value").notNull(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+// Balance transaction ledger for proper balance tracking
+export const balanceTransactions = pgTable("balance_transactions", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  userId: varchar("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  transactionId: varchar("transaction_id").references(() => transactions.id),
+  type: text("type").notNull(), // 'credit', 'debit', 'adjustment'
+  amount: decimal("amount", { precision: 10, scale: 2 }).notNull(),
+  balanceBefore: decimal("balance_before", { precision: 10, scale: 2 }).notNull(),
+  balanceAfter: decimal("balance_after", { precision: 10, scale: 2 }).notNull(),
+  description: text("description"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
 // Zod schemas for validation
 export const insertUserSchema = createInsertSchema(users).omit({
   id: true,
@@ -146,6 +181,22 @@ export const insertLicenseAgreementSchema = createInsertSchema(licenseAgreements
   updatedAt: true,
 });
 
+export const insertUserLicenseAcceptanceSchema = createInsertSchema(userLicenseAcceptances).omit({
+  id: true,
+  acceptedAt: true,
+});
+
+export const insertTranslationSchema = createInsertSchema(translations).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+
+export const insertBalanceTransactionSchema = createInsertSchema(balanceTransactions).omit({
+  id: true,
+  createdAt: true,
+});
+
 // Export types
 export type User = typeof users.$inferSelect;
 export type InsertUser = z.infer<typeof insertUserSchema>;
@@ -166,3 +217,12 @@ export type InsertDocument = z.infer<typeof insertDocumentSchema>;
 
 export type LicenseAgreement = typeof licenseAgreements.$inferSelect;
 export type InsertLicenseAgreement = z.infer<typeof insertLicenseAgreementSchema>;
+
+export type UserLicenseAcceptance = typeof userLicenseAcceptances.$inferSelect;
+export type InsertUserLicenseAcceptance = z.infer<typeof insertUserLicenseAcceptanceSchema>;
+
+export type Translation = typeof translations.$inferSelect;
+export type InsertTranslation = z.infer<typeof insertTranslationSchema>;
+
+export type BalanceTransaction = typeof balanceTransactions.$inferSelect;
+export type InsertBalanceTransaction = z.infer<typeof insertBalanceTransactionSchema>;

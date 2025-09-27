@@ -1,6 +1,7 @@
-import { drizzle } from "drizzle-orm/neon-http";
-import { neon } from "@neondatabase/serverless";
-import { eq, or, desc, asc } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import { eq, or, desc, asc, and, sql } from "drizzle-orm";
+import bcrypt from "bcryptjs";
 import { 
   type User, type InsertUser, type UpdateUser, type LoginRequest,
   type Review, type InsertReview,
@@ -8,15 +9,19 @@ import {
   type Product, type InsertProduct,
   type Document, type InsertDocument,
   type LicenseAgreement, type InsertLicenseAgreement,
-  users, reviews, transactions, products, documents, licenseAgreements
+  type UserLicenseAcceptance, type InsertUserLicenseAcceptance,
+  type Translation, type InsertTranslation,
+  type BalanceTransaction, type InsertBalanceTransaction,
+  users, reviews, transactions, products, documents, licenseAgreements,
+  userLicenseAcceptances, translations, balanceTransactions
 } from "@shared/schema";
 
 if (!process.env.DATABASE_URL) {
   throw new Error("DATABASE_URL is required");
 }
 
-const sql = neon(process.env.DATABASE_URL);
-const db = drizzle(sql);
+const connection = postgres(process.env.DATABASE_URL);
+const db = drizzle(connection);
 
 export interface IStorage {
   // User methods
@@ -26,7 +31,7 @@ export interface IStorage {
   getUserByEmailOrPhone(emailOrPhone: string): Promise<User | undefined>;
   createUser(user: InsertUser): Promise<User>;
   updateUser(id: string, user: UpdateUser): Promise<User | undefined>;
-  updateUserBalance(id: string, amount: string): Promise<void>;
+  validatePassword(plainPassword: string, hashedPassword: string): Promise<boolean>;
   
   // Review methods
   createReview(review: InsertReview & { userId: string }): Promise<Review>;
@@ -58,6 +63,20 @@ export interface IStorage {
   getActiveLicenseAgreement(): Promise<LicenseAgreement | undefined>;
   getAllLicenseAgreements(): Promise<LicenseAgreement[]>;
   updateLicenseAgreement(id: string, agreement: Partial<InsertLicenseAgreement>): Promise<LicenseAgreement | undefined>;
+  
+  // License acceptance methods
+  recordLicenseAcceptance(acceptance: InsertUserLicenseAcceptance): Promise<UserLicenseAcceptance>;
+  getUserLicenseAcceptances(userId: string): Promise<UserLicenseAcceptance[]>;
+  
+  // Translation methods
+  createTranslation(translation: InsertTranslation): Promise<Translation>;
+  getTranslations(entityType: string, entityId: string, language?: string): Promise<Translation[]>;
+  updateTranslation(id: string, translation: Partial<InsertTranslation>): Promise<Translation | undefined>;
+  
+  // Balance transaction methods
+  createBalanceTransaction(transaction: InsertBalanceTransaction): Promise<BalanceTransaction>;
+  getUserBalanceTransactions(userId: string): Promise<BalanceTransaction[]>;
+  processTransactionApproval(transactionId: string, adminId: string): Promise<void>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -85,7 +104,12 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createUser(user: InsertUser): Promise<User> {
-    const result = await db.insert(users).values(user).returning();
+    // Hash password before storing
+    const hashedPassword = await bcrypt.hash(user.password, 12);
+    const result = await db.insert(users).values({
+      ...user,
+      password: hashedPassword
+    }).returning();
     return result[0];
   }
 
@@ -94,8 +118,8 @@ export class DatabaseStorage implements IStorage {
     return result[0];
   }
 
-  async updateUserBalance(id: string, amount: string): Promise<void> {
-    await db.update(users).set({ balance: amount, updatedAt: new Date() }).where(eq(users.id, id));
+  async validatePassword(plainPassword: string, hashedPassword: string): Promise<boolean> {
+    return await bcrypt.compare(plainPassword, hashedPassword);
   }
 
   // Review methods
@@ -212,6 +236,120 @@ export class DatabaseStorage implements IStorage {
   async updateLicenseAgreement(id: string, agreement: Partial<InsertLicenseAgreement>): Promise<LicenseAgreement | undefined> {
     const result = await db.update(licenseAgreements).set({ ...agreement, updatedAt: new Date() }).where(eq(licenseAgreements.id, id)).returning();
     return result[0];
+  }
+
+  // License acceptance methods
+  async recordLicenseAcceptance(acceptance: InsertUserLicenseAcceptance): Promise<UserLicenseAcceptance> {
+    // Record acceptance and update user fields atomically
+    const result = await db.transaction(async (tx) => {
+      // Insert acceptance record
+      const acceptanceResult = await tx.insert(userLicenseAcceptances).values(acceptance).returning();
+      
+      // Update user's license fields
+      await tx.update(users).set({
+        licenseAccepted: true,
+        licenseAcceptedAt: new Date(),
+        updatedAt: new Date()
+      }).where(eq(users.id, acceptance.userId));
+      
+      return acceptanceResult[0];
+    });
+    return result;
+  }
+
+  async getUserLicenseAcceptances(userId: string): Promise<UserLicenseAcceptance[]> {
+    return await db.select().from(userLicenseAcceptances)
+      .where(eq(userLicenseAcceptances.userId, userId))
+      .orderBy(desc(userLicenseAcceptances.acceptedAt));
+  }
+
+  // Translation methods
+  async createTranslation(translation: InsertTranslation): Promise<Translation> {
+    const result = await db.insert(translations).values(translation).returning();
+    return result[0];
+  }
+
+  async getTranslations(entityType: string, entityId: string, language?: string): Promise<Translation[]> {
+    const conditions = [
+      eq(translations.entityType, entityType),
+      eq(translations.entityId, entityId)
+    ];
+    
+    if (language) {
+      conditions.push(eq(translations.language, language));
+    }
+
+    return await db.select().from(translations)
+      .where(and(...conditions))
+      .orderBy(asc(translations.fieldName));
+  }
+
+  async updateTranslation(id: string, translation: Partial<InsertTranslation>): Promise<Translation | undefined> {
+    const result = await db.update(translations).set({ ...translation, updatedAt: new Date() }).where(eq(translations.id, id)).returning();
+    return result[0];
+  }
+
+  // Balance transaction methods
+  async createBalanceTransaction(transaction: InsertBalanceTransaction): Promise<BalanceTransaction> {
+    const result = await db.insert(balanceTransactions).values(transaction).returning();
+    return result[0];
+  }
+
+  async getUserBalanceTransactions(userId: string): Promise<BalanceTransaction[]> {
+    return await db.select().from(balanceTransactions)
+      .where(eq(balanceTransactions.userId, userId))
+      .orderBy(desc(balanceTransactions.createdAt));
+  }
+
+  async processTransactionApproval(transactionId: string, adminId: string): Promise<void> {
+    // Start transaction for atomic balance update with SQL arithmetic
+    await db.transaction(async (tx) => {
+      // Get the transaction
+      const transaction = await tx.select().from(transactions).where(eq(transactions.id, transactionId)).limit(1);
+      if (!transaction[0] || transaction[0].status !== 'pending') {
+        throw new Error('Transaction not found or already processed');
+      }
+
+      // Get current user balance for ledger record
+      const user = await tx.select({
+        id: users.id,
+        balance: users.balance
+      }).from(users).where(eq(users.id, transaction[0].userId)).limit(1);
+      
+      if (!user[0]) {
+        throw new Error('User not found');
+      }
+
+      // Update transaction status
+      await tx.update(transactions).set({
+        status: 'approved',
+        processedBy: adminId,
+        processedAt: new Date(),
+        updatedAt: new Date()
+      }).where(eq(transactions.id, transactionId));
+
+      // Update user balance using SQL arithmetic to prevent floating-point errors
+      await tx.update(users).set({
+        balance: sql`balance + ${transaction[0].amount}`,
+        updatedAt: new Date()
+      }).where(eq(users.id, transaction[0].userId));
+
+      // Get the updated balance for ledger record
+      const updatedUser = await tx.select({
+        balance: users.balance
+      }).from(users).where(eq(users.id, transaction[0].userId)).limit(1);
+
+      // Create balance transaction record with exact values
+      await tx.insert(balanceTransactions).values({
+        userId: transaction[0].userId,
+        transactionId: transactionId,
+        type: 'credit',
+        amount: transaction[0].amount,
+        balanceBefore: user[0].balance,
+        balanceAfter: updatedUser[0].balance,
+        description: `Balance top-up approved by admin`
+      });
+    });
   }
 }
 
