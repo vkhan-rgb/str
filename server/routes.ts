@@ -4,11 +4,13 @@ import session from "express-session";
 import { storage } from "./storage";
 import { 
   insertUserSchema, 
-  loginSchema, 
+  loginSchema,
+  insertLicenseAgreementSchema,
   type User,
   type InsertUser 
 } from "@shared/schema";
 import { z } from "zod";
+import { sql } from "drizzle-orm";
 
 // Extend session type to include user
 declare module "express-session" {
@@ -83,6 +85,22 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       // Create user
       const user = await storage.createUser(validatedData);
+      
+      // If user accepted license, record the acceptance
+      if (validatedData.licenseAccepted) {
+        const activeLicense = await storage.getActiveLicenseAgreement();
+        if (activeLicense) {
+          const ipAddress = req.ip || req.connection.remoteAddress || 'unknown';
+          const userAgent = req.get('User-Agent') || 'unknown';
+          
+          await storage.recordLicenseAcceptance({
+            userId: user.id,
+            licenseAgreementId: activeLicense.id,
+            ipAddress,
+            userAgent
+          });
+        }
+      }
       
       // Regenerate session to prevent session fixation
       req.session.regenerate((err) => {
@@ -212,6 +230,123 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json({ user: userWithoutPassword });
     } catch (error) {
       console.error("Get current user error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // License Agreement Routes
+  
+  // Get current active license agreement (public endpoint)
+  app.get("/api/license/current", async (req: Request, res: Response) => {
+    try {
+      const licenseAgreement = await storage.getActiveLicenseAgreement();
+      if (!licenseAgreement) {
+        return res.status(404).json({ message: "No active license agreement found" });
+      }
+      res.json({ licenseAgreement });
+    } catch (error) {
+      console.error("Get license agreement error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Get user's license acceptance history
+  app.get("/api/license/history", requireAuth, async (req: Request, res: Response) => {
+    try {
+      const acceptances = await storage.getUserLicenseAcceptances(req.session.userId!);
+      res.json({ acceptances });
+    } catch (error) {
+      console.error("Get license history error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Accept a license agreement
+  app.post("/api/license/accept", requireAuth, async (req: Request, res: Response) => {
+    try {
+      const { licenseAgreementId } = req.body;
+      
+      if (!licenseAgreementId) {
+        return res.status(400).json({ message: "License agreement ID is required" });
+      }
+
+      // Get client IP and user agent for tracking
+      const ipAddress = req.ip || req.connection.remoteAddress || 'unknown';
+      const userAgent = req.get('User-Agent') || 'unknown';
+
+      const acceptance = await storage.recordLicenseAcceptance({
+        userId: req.session.userId!,
+        licenseAgreementId,
+        ipAddress,
+        userAgent
+      });
+
+      res.json({ 
+        message: "License agreement accepted successfully", 
+        acceptance 
+      });
+    } catch (error) {
+      console.error("License acceptance error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Admin License Agreement Routes
+  
+  // Create new license agreement (admin only)
+  app.post("/api/admin/license", requireAuth, requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const validatedData = insertLicenseAgreementSchema.parse(req.body);
+      const licenseAgreement = await storage.createLicenseAgreementAtomic(validatedData);
+      res.status(201).json({ 
+        message: "License agreement created successfully", 
+        licenseAgreement 
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({ 
+          message: "Validation error", 
+          errors: error.errors 
+        });
+      }
+      console.error("Create license agreement error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Get all license agreements (admin only)
+  app.get("/api/admin/license", requireAuth, requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const agreements = await storage.getAllLicenseAgreements();
+      res.json({ agreements });
+    } catch (error) {
+      console.error("Get all license agreements error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Update license agreement (admin only)
+  app.put("/api/admin/license/:id", requireAuth, requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const validatedData = insertLicenseAgreementSchema.partial().parse(req.body);
+      const licenseAgreement = await storage.updateLicenseAgreementAtomic(id, validatedData);
+      if (!licenseAgreement) {
+        return res.status(404).json({ message: "License agreement not found" });
+      }
+      
+      res.json({ 
+        message: "License agreement updated successfully", 
+        licenseAgreement 
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({ 
+          message: "Validation error", 
+          errors: error.errors 
+        });
+      }
+      console.error("Update license agreement error:", error);
       res.status(500).json({ message: "Internal server error" });
     }
   });

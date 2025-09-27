@@ -63,6 +63,10 @@ export interface IStorage {
   getActiveLicenseAgreement(): Promise<LicenseAgreement | undefined>;
   getAllLicenseAgreements(): Promise<LicenseAgreement[]>;
   updateLicenseAgreement(id: string, agreement: Partial<InsertLicenseAgreement>): Promise<LicenseAgreement | undefined>;
+  deactivateAllLicenseAgreements(): Promise<void>;
+  deactivateAllLicenseAgreementsExcept(exceptId: string): Promise<void>;
+  createLicenseAgreementAtomic(agreement: InsertLicenseAgreement): Promise<LicenseAgreement>;
+  updateLicenseAgreementAtomic(id: string, agreement: Partial<InsertLicenseAgreement>): Promise<LicenseAgreement | undefined>;
   
   // License acceptance methods
   recordLicenseAcceptance(acceptance: InsertUserLicenseAcceptance): Promise<UserLicenseAcceptance>;
@@ -261,6 +265,66 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(userLicenseAcceptances)
       .where(eq(userLicenseAcceptances.userId, userId))
       .orderBy(desc(userLicenseAcceptances.acceptedAt));
+  }
+
+  async deactivateAllLicenseAgreements(): Promise<void> {
+    await db.update(licenseAgreements).set({ 
+      isActive: false, 
+      updatedAt: new Date() 
+    });
+  }
+
+  async deactivateAllLicenseAgreementsExcept(exceptId: string): Promise<void> {
+    await db.update(licenseAgreements).set({ 
+      isActive: false, 
+      updatedAt: new Date() 
+    }).where(sql`${licenseAgreements.id} != ${exceptId}`);
+  }
+
+  async createLicenseAgreementAtomic(agreement: InsertLicenseAgreement): Promise<LicenseAgreement> {
+    const result = await db.transaction(async (tx) => {
+      // If this is being set as active, deactivate all other agreements first
+      if (agreement.isActive) {
+        await tx.update(licenseAgreements).set({ 
+          isActive: false, 
+          updatedAt: new Date() 
+        });
+      }
+      
+      // Create the new agreement
+      const createResult = await tx.insert(licenseAgreements).values(agreement).returning();
+      return createResult[0];
+    });
+    
+    return result;
+  }
+
+  async updateLicenseAgreementAtomic(id: string, agreement: Partial<InsertLicenseAgreement>): Promise<LicenseAgreement | undefined> {
+    const result = await db.transaction(async (tx) => {
+      // First verify the target agreement exists
+      const existing = await tx.select().from(licenseAgreements).where(eq(licenseAgreements.id, id)).limit(1);
+      if (!existing.length) {
+        return undefined;
+      }
+      
+      // If this is being set as active, deactivate all other agreements first
+      if (agreement.isActive) {
+        await tx.update(licenseAgreements).set({ 
+          isActive: false, 
+          updatedAt: new Date() 
+        }).where(sql`${licenseAgreements.id} != ${id}`);
+      }
+      
+      // Update the target agreement
+      const updateResult = await tx.update(licenseAgreements)
+        .set({ ...agreement, updatedAt: new Date() })
+        .where(eq(licenseAgreements.id, id))
+        .returning();
+      
+      return updateResult[0];
+    });
+    
+    return result;
   }
 
   // Translation methods
