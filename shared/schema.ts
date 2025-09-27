@@ -49,6 +49,10 @@ export const reviews = pgTable("reviews", {
   moderatorId: varchar("moderator_id").references(() => users.id),
   moderatorNote: text("moderator_note"),
   moderatedAt: timestamp("moderated_at"),
+  // Auto-moderation audit fields
+  autoModerationScore: integer("auto_moderation_score").default(0),
+  autoModerationFlags: text("auto_moderation_flags"), // JSON array of flags
+  autoModeratedAt: timestamp("auto_moderated_at"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });

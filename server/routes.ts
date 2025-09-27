@@ -6,6 +6,7 @@ import {
   insertUserSchema, 
   loginSchema,
   insertLicenseAgreementSchema,
+  insertReviewSchema,
   type User,
   type InsertUser 
 } from "@shared/schema";
@@ -36,7 +37,96 @@ const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
   next();
 };
 
+
 export async function registerRoutes(app: Express): Promise<Server> {
+  // Automatic moderation system
+  interface ModerationResult {
+    status: "pending" | "approved" | "rejected";
+    flags: string[];
+    score: number;
+  }
+
+  async function applyAutoModeration(reviewData: any): Promise<ModerationResult> {
+    const flags: string[] = [];
+    let score = 0;
+    
+    const text = `${reviewData.title} ${reviewData.content}`.toLowerCase();
+    
+    // Spam detection patterns
+    const spamPatterns = [
+      /(.)\1{4,}/g, // Repeated characters (aaaaa)
+      /\b(buy|sale|cheap|discount|promo|free|win|cash|money|urgent|act now|limited time)\b/g,
+      /https?:\/\/[^\s]+/g, // URLs
+      /\b\d{10,}\b/g, // Phone numbers
+      /\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/g, // Email addresses
+    ];
+    
+    // Profanity and inappropriate content
+    const profanityPatterns = [
+      /\b(damn|hell|crap|stupid|idiot|terrible|awful|worst|hate|sucks|scam|fraud|fake)\b/g,
+    ];
+    
+    // Spam detection
+    spamPatterns.forEach(pattern => {
+      const matches = text.match(pattern);
+      if (matches) {
+        flags.push(`spam_pattern: ${pattern.source}`);
+        score += matches.length * 20;
+      }
+    });
+    
+    // Profanity detection
+    profanityPatterns.forEach(pattern => {
+      const matches = text.match(pattern);
+      if (matches) {
+        flags.push(`profanity: ${pattern.source}`);
+        score += matches.length * 15;
+      }
+    });
+    
+    // Length checks
+    if (reviewData.title.length < 3) {
+      flags.push("title_too_short");
+      score += 10;
+    }
+    
+    if (reviewData.content.length < 10) {
+      flags.push("content_too_short");
+      score += 15;
+    }
+    
+    if (reviewData.content.length > 2000) {
+      flags.push("content_too_long");
+      score += 10;
+    }
+    
+    // Rating validation
+    if (reviewData.rating < 1 || reviewData.rating > 5) {
+      flags.push("invalid_rating");
+      score += 30;
+    }
+    
+    // All caps detection (use original text before lowercasing)
+    const originalText = `${reviewData.title} ${reviewData.content}`;
+    const upperCaseRatio = (originalText.match(/[A-Z]/g) || []).length / originalText.length;
+    if (upperCaseRatio > 0.7) {
+      flags.push("excessive_caps");
+      score += 20;
+    }
+    
+    // Determine status based on score
+    let status: "pending" | "approved" | "rejected";
+    if (score >= 50) {
+      status = "rejected";
+    } else if (score >= 20) {
+      status = "pending";
+    } else {
+      status = "approved";
+    }
+    
+    return { status, flags, score };
+  }
+
   // Require SESSION_SECRET in production
   if (process.env.NODE_ENV === 'production' && !process.env.SESSION_SECRET) {
     throw new Error('SESSION_SECRET environment variable is required in production');
@@ -347,6 +437,107 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }
       console.error("Update license agreement error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Review Routes
+  
+  // Create a new review (authenticated users)
+  app.post("/api/reviews", requireAuth, async (req: Request, res: Response) => {
+    try {
+      const validatedData = insertReviewSchema.parse(req.body);
+      
+      // Apply automatic moderation
+      const moderationResult = await applyAutoModeration(validatedData);
+      
+      // Create review with auto-moderation status and audit data
+      const review = await storage.createReview({
+        ...validatedData,
+        userId: req.session.userId!,
+        status: moderationResult.status,
+        autoModerationScore: moderationResult.score,
+        autoModerationFlags: JSON.stringify(moderationResult.flags),
+        autoModeratedAt: new Date()
+      });
+      
+      res.status(201).json({ 
+        message: "Review created successfully", 
+        review,
+        moderation: moderationResult
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({ 
+          message: "Validation error", 
+          errors: error.errors 
+        });
+      }
+      console.error("Create review error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Get approved reviews (public endpoint)
+  app.get("/api/reviews/approved", async (req: Request, res: Response) => {
+    try {
+      const reviews = await storage.getApprovedReviews();
+      res.json({ reviews });
+    } catch (error) {
+      console.error("Get approved reviews error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Get user's own reviews
+  app.get("/api/reviews/user", requireAuth, async (req: Request, res: Response) => {
+    try {
+      const reviews = await storage.getReviewsByUser(req.session.userId!);
+      res.json({ reviews });
+    } catch (error) {
+      console.error("Get user reviews error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Admin: Get all reviews
+  app.get("/api/admin/reviews", requireAuth, requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const reviews = await storage.getAllReviews();
+      res.json({ reviews });
+    } catch (error) {
+      console.error("Get all reviews error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // Admin: Update review status
+  app.put("/api/admin/reviews/:id/status", requireAuth, requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const { status, note } = req.body;
+      
+      if (!["pending", "approved", "rejected", "hidden"].includes(status)) {
+        return res.status(400).json({ message: "Invalid status" });
+      }
+      
+      const review = await storage.updateReviewStatus(
+        id, 
+        status, 
+        req.session.userId!, 
+        note
+      );
+      
+      if (!review) {
+        return res.status(404).json({ message: "Review not found" });
+      }
+      
+      res.json({ 
+        message: "Review status updated successfully", 
+        review 
+      });
+    } catch (error) {
+      console.error("Update review status error:", error);
       res.status(500).json({ message: "Internal server error" });
     }
   });

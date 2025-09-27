@@ -34,7 +34,7 @@ export interface IStorage {
   validatePassword(plainPassword: string, hashedPassword: string): Promise<boolean>;
   
   // Review methods
-  createReview(review: InsertReview & { userId: string }): Promise<Review>;
+  createReview(review: InsertReview & { userId: string; autoModerationScore?: number; autoModerationFlags?: string; autoModeratedAt?: Date }): Promise<Review>;
   getReviewsByUser(userId: string): Promise<Review[]>;
   getApprovedReviews(): Promise<Review[]>;
   getAllReviews(): Promise<Review[]>;
@@ -127,7 +127,7 @@ export class DatabaseStorage implements IStorage {
   }
 
   // Review methods
-  async createReview(review: InsertReview & { userId: string }): Promise<Review> {
+  async createReview(review: InsertReview & { userId: string; autoModerationScore?: number; autoModerationFlags?: string; autoModeratedAt?: Date }): Promise<Review> {
     const result = await db.insert(reviews).values(review).returning();
     return result[0];
   }
